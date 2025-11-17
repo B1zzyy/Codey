@@ -3,6 +3,8 @@
 import { useState, useRef, useEffect } from 'react';
 import dynamic from 'next/dynamic';
 import ThemeToggle from '@/components/ThemeToggle';
+import AuthModal from '@/components/AuthModal';
+import { supabase } from '@/lib/supabase';
 import { LeetCodeProblem, getRandomProblem } from '@/lib/leetcode';
 import { TestCase, TestResult, extractTestCasesFromContent, runTests } from '@/lib/testRunner';
 
@@ -44,8 +46,126 @@ export default function Home() {
   } | null>(null);
   const [showSubmissionResult, setShowSubmissionResult] = useState(false);
   const [activeProblemTab, setActiveProblemTab] = useState<'problem' | 'results'>('problem');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [loginEmail, setLoginEmail] = useState<string>('');
+  const [user, setUser] = useState<any>(null);
+  const [userProfile, setUserProfile] = useState<{ username?: string; email?: string } | null>(null);
+  const [showProfileDropdown, setShowProfileDropdown] = useState(false);
+  const profileDropdownRef = useRef<HTMLDivElement>(null);
+  const [userStats, setUserStats] = useState<{
+    totalInterviews: number;
+    averageScore: number;
+    problemsSolved: number;
+    bestStreak: number;
+    currentStreak: number;
+    scoreTrend: number[];
+    difficultyDistribution: { Easy: number; Medium: number; Hard: number };
+    thisWeekInterviews: number;
+    thisMonthProblems: number;
+  } | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+  const [isAudioDetected, setIsAudioDetected] = useState(false);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
   const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const audioCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const lastResultIndexRef = useRef<number>(0); // Track which results we've already processed
+  const isRecordingRef = useRef<boolean>(false); // Track current recording state for onend handler
+  const sessionStartedRef = useRef<boolean>(false); // Track current session state for onend handler
+  const isSubmittingRef = useRef<boolean>(false); // Track current submitting state for onend handler
+
+  // Check authentication state
+  useEffect(() => {
+    // Get initial session
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        setUser(session.user);
+        setUserProfile({
+          username: session.user.user_metadata?.username || session.user.email?.split('@')[0],
+          email: session.user.email,
+        });
+      }
+    });
+
+    // Listen for auth changes
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        setUser(session.user);
+        setUserProfile({
+          username: session.user.user_metadata?.username || session.user.email?.split('@')[0],
+          email: session.user.email,
+        });
+      } else {
+        setUser(null);
+        setUserProfile(null);
+      }
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  // Fetch user stats
+  useEffect(() => {
+    const fetchUserStats = async () => {
+      if (!user) {
+        setUserStats(null);
+        return;
+      }
+
+      setLoadingStats(true);
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session) {
+          setUserStats(null);
+          setLoadingStats(false);
+          return;
+        }
+
+        const response = await fetch('/api/user/stats', {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+          },
+        });
+
+        if (response.ok) {
+          const stats = await response.json();
+          setUserStats(stats);
+        } else {
+          console.error('Failed to fetch user stats');
+          setUserStats(null);
+        }
+      } catch (error) {
+        console.error('Error fetching user stats:', error);
+        setUserStats(null);
+      } finally {
+        setLoadingStats(false);
+      }
+    };
+
+    fetchUserStats();
+  }, [user]);
+
+  // Close dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (profileDropdownRef.current && !profileDropdownRef.current.contains(event.target as Node)) {
+        setShowProfileDropdown(false);
+      }
+    };
+
+    if (showProfileDropdown) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showProfileDropdown]);
 
   const languages = [
     { value: 'javascript', label: 'JavaScript' },
@@ -135,44 +255,121 @@ export default function Home() {
         recognition.lang = 'en-US';
 
         recognition.onresult = (event: SpeechRecognitionEvent) => {
-          const currentTranscript = Array.from(event.results)
-            .map(result => result[0].transcript)
-            .join('');
+          // The event.results contains ALL results so far, not just new ones
+          // We need to only process the NEW results that we haven't seen yet
+          const results = event.results;
+          const currentIndex = lastResultIndexRef.current;
           
-          console.log('🎤 New transcript chunk:', currentTranscript);
-          setTranscript(prev => {
-            const updated = [...prev, currentTranscript];
-            console.log('🎤 Updated transcript array:', updated);
-            return updated;
-          });
-        };
-
-        recognition.onerror = (event: any) => {
-          console.error('Speech recognition error:', event.error);
-          if (event.error === 'no-speech') {
-            return;
+          console.log('🎤 onresult fired - Total results:', results.length, 'Last processed index:', currentIndex);
+          
+          // Process only new results (from currentIndex to the end)
+          const newTranscripts: string[] = [];
+          for (let i = currentIndex; i < results.length; i++) {
+            const result = results[i];
+            const transcript = result[0].transcript;
+            const isFinal = result.isFinal;
+            
+            console.log(`🎤 Result ${i}: isFinal=${isFinal}, transcript="${transcript}"`);
+            
+            // Only process final results (not interim)
+            if (isFinal) {
+              if (transcript.trim()) {
+                newTranscripts.push(transcript);
+                console.log(`🎤 ✅ Added final transcript chunk: "${transcript}"`);
+              } else {
+                console.log(`🎤 ⚠️ Skipped empty transcript at index ${i}`);
+              }
+            } else {
+              console.log(`🎤 ⏳ Interim result (not final yet): "${transcript}"`);
+            }
+          }
+          
+          // Update the last processed index
+          lastResultIndexRef.current = results.length;
+          
+          if (newTranscripts.length > 0) {
+            console.log('🎤 📝 Processing', newTranscripts.length, 'new transcript chunk(s):', newTranscripts);
+            setTranscript(prev => {
+              const updated = [...prev, ...newTranscripts];
+              const fullText = updated.join(' ');
+              console.log('🎤 ✅ Updated transcript array (length):', updated.length);
+              console.log('🎤 ✅ Total transcript length (chars):', fullText.length);
+              console.log('🎤 ✅ Full transcript so far:', fullText);
+              return updated;
+            });
+          } else {
+            console.log('🎤 ℹ️ No new final transcripts to add (might be interim results or empty)');
           }
         };
 
+        recognition.onerror = (event: any) => {
+          console.error('🎤 ❌ Speech recognition error:', event.error);
+          console.error('🎤 ❌ Error details:', event);
+          
+          // Handle specific errors
+          if (event.error === 'no-speech') {
+            console.log('🎤 ℹ️ No speech detected (this is normal during silence)');
+            return;
+          } else if (event.error === 'not-allowed') {
+            console.error('🎤 ❌ Microphone permission denied! Please allow microphone access.');
+            alert('Microphone permission denied. Please allow microphone access in your browser settings.');
+          } else if (event.error === 'aborted') {
+            console.log('🎤 ℹ️ Recognition was aborted (this is normal when stopping)');
+          } else if (event.error === 'network') {
+            console.error('🎤 ❌ Network error - speech recognition service unavailable');
+          } else {
+            console.error('🎤 ❌ Unknown speech recognition error:', event.error);
+          }
+        };
+
+        recognition.onstart = () => {
+          console.log('🎤 ✅ Recognition started successfully!');
+          console.log('🎤 ✅ Microphone should now be active');
+        };
+
         recognition.onend = () => {
-          console.log('🎤 Recognition onend fired:', { isRecording, sessionStarted, isSubmitting, currentRef: recognitionRef.current === recognition });
-          console.log('🎤 onend - Will check if should restart...');
+          // Use refs to get current state values (not closure values)
+          const currentIsRecording = isRecordingRef.current;
+          const currentSessionStarted = sessionStartedRef.current;
+          const currentIsSubmitting = isSubmittingRef.current;
+          
+          console.log('🎤 ⚠️ Recognition onend fired');
+          console.log('🎤 ⚠️ onend state:', { 
+            isRecording: currentIsRecording, 
+            sessionStarted: currentSessionStarted, 
+            isSubmitting: currentIsSubmitting, 
+            currentRef: recognitionRef.current === recognition,
+            transcriptLength: transcript.length
+          });
+          
           // Only restart if we're still recording AND session is still active AND not submitting
-          if (isRecording && sessionStarted && recognitionRef.current === recognition && !isSubmitting) {
-            console.log('🎤 Auto-restarting recognition - THIS SHOULD NOT HAPPEN AFTER SUBMIT');
+          if (currentIsRecording && currentSessionStarted && recognitionRef.current === recognition && !currentIsSubmitting) {
+            console.log('🎤 🔄 Auto-restarting recognition (normal behavior for continuous mode)');
             try {
-              recognition.start();
-              console.log('🎤 Recognition restarted - THIS IS A PROBLEM');
+              // Small delay before restarting to avoid immediate restart loops
+              setTimeout(() => {
+                // Check state again in the timeout using refs
+                if (isRecordingRef.current && sessionStartedRef.current && recognitionRef.current === recognition && !isSubmittingRef.current) {
+                  recognition.start();
+                  console.log('🎤 ✅ Recognition restarted');
+                } else {
+                  console.log('🎤 ⚠️ State changed, not restarting:', {
+                    isRecording: isRecordingRef.current,
+                    sessionStarted: sessionStartedRef.current,
+                    isSubmitting: isSubmittingRef.current
+                  });
+                }
+              }, 100);
             } catch (e) {
-              console.error('🎤 Error restarting recognition:', e);
+              console.error('🎤 ❌ Error restarting recognition:', e);
               // Already started or stopped, ignore
             }
           } else {
-            console.log('🎤 Not restarting recognition - Good!', {
-              reason: !isRecording ? 'isRecording is false' :
-                      !sessionStarted ? 'session not started' :
+            console.log('🎤 ℹ️ Not restarting recognition:', {
+              reason: !currentIsRecording ? 'isRecording is false' :
+                      !currentSessionStarted ? 'session not started' :
                       recognitionRef.current !== recognition ? 'ref mismatch' :
-                      isSubmitting ? 'isSubmitting is true' : 'unknown'
+                      currentIsSubmitting ? 'isSubmitting is true' : 'unknown'
             });
           }
         };
@@ -185,19 +382,26 @@ export default function Home() {
       if (!isSubmitting && !submissionResult && recognitionRef.current) {
         if (sessionStarted && !isRecording) {
           // Auto-start recording when session starts
-          console.log('🎤 Starting recognition (effect) - session started');
+          console.log('🎤 Starting recognition (effect) - session started, isRecording:', isRecording);
           try {
             recognitionRef.current.start();
             setIsRecording(true);
-          } catch (e) {
-            console.error('Failed to start recording:', e);
+            isRecordingRef.current = true; // Update ref
+            console.log('🎤 ✅ Called recognition.start() and set isRecording to true');
+          } catch (e: any) {
+            console.error('🎤 ❌ Failed to start recording:', e);
+            console.error('🎤 ❌ Error message:', e.message);
+            console.error('🎤 ❌ Error name:', e.name);
+            // If start fails, reset isRecording
+            setIsRecording(false);
+            isRecordingRef.current = false; // Update ref
           }
         } else if (isRecording && sessionStarted) {
           // Keep recording running
-          console.log('🎤 Recognition already running');
+          console.log('🎤 ℹ️ Recognition already running (isRecording:', isRecording, ')');
         } else if (!isRecording && sessionStarted) {
           // Stop if we're not recording but session is active (shouldn't happen normally)
-          console.log('🎤 Stopping recognition in effect - isRecording is false');
+          console.log('🎤 ⚠️ Stopping recognition in effect - isRecording is false');
           try {
             recognitionRef.current.stop();
             console.log('🎤 Recognition stopped in effect');
@@ -220,6 +424,101 @@ export default function Home() {
       }
     };
   }, [sessionStarted, isRecording, isSubmitting, submissionResult]);
+
+  // Audio activity detection - monitor microphone input levels
+  useEffect(() => {
+    if (!isRecording || !sessionStarted || isSubmitting || submissionResult) {
+      // Clean up audio monitoring
+      if (audioCheckIntervalRef.current) {
+        clearInterval(audioCheckIntervalRef.current);
+        audioCheckIntervalRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach(track => track.stop());
+        audioStreamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(console.error);
+        audioContextRef.current = null;
+      }
+      analyserRef.current = null;
+      setIsAudioDetected(false);
+      return;
+    }
+
+    // Set up audio monitoring
+    const setupAudioMonitoring = async () => {
+      try {
+        // Get microphone stream
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioStreamRef.current = stream;
+
+        // Create audio context and analyser
+        const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+        audioContextRef.current = audioContext;
+        
+        const analyser = audioContext.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.8;
+        analyserRef.current = analyser;
+
+        // Connect microphone to analyser
+        const source = audioContext.createMediaStreamSource(stream);
+        source.connect(analyser);
+
+        // Check audio levels periodically
+        const dataArray = new Uint8Array(analyser.fftSize);
+        
+        const checkAudioLevel = () => {
+          if (!analyserRef.current || !isRecording) {
+            return;
+          }
+
+          // Use time domain data for more accurate voice detection
+          analyserRef.current.getByteTimeDomainData(dataArray);
+          
+          // Calculate RMS (Root Mean Square) for volume detection
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            const normalized = (dataArray[i] - 128) / 128; // Normalize to -1 to 1
+            sum += normalized * normalized;
+          }
+          const rms = Math.sqrt(sum / dataArray.length);
+          
+          // Threshold: consider audio detected if RMS is above 0.01 (adjust as needed)
+          // This is a low threshold to detect even quiet speech
+          const threshold = 0.01;
+          setIsAudioDetected(rms > threshold);
+        };
+
+        // Check audio every 100ms
+        audioCheckIntervalRef.current = setInterval(checkAudioLevel, 100);
+      } catch (error) {
+        console.error('Error setting up audio monitoring:', error);
+        setIsAudioDetected(false);
+      }
+    };
+
+    setupAudioMonitoring();
+
+    return () => {
+      // Cleanup
+      if (audioCheckIntervalRef.current) {
+        clearInterval(audioCheckIntervalRef.current);
+        audioCheckIntervalRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach(track => track.stop());
+        audioStreamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(console.error);
+        audioContextRef.current = null;
+      }
+      analyserRef.current = null;
+      setIsAudioDetected(false);
+    };
+  }, [isRecording, sessionStarted, isSubmitting, submissionResult]);
 
   // Update code template when language changes
   const updateCodeTemplate = (language: string, problem: LeetCodeProblem | null) => {
@@ -268,13 +567,19 @@ export default function Home() {
   const startSession = async () => {
     setIsLoadingProblem(true);
     setSessionStarted(true);
+    sessionStartedRef.current = true; // Update ref
     
     // Reset submission state
     setIsSubmitting(false);
+    isSubmittingRef.current = false; // Update ref
     setSubmissionResult(null);
     setShowSubmissionResult(false);
     setActiveProblemTab('problem');
     setFinalTime(null);
+    
+    // Reset transcript tracking
+    setTranscript([]);
+    lastResultIndexRef.current = 0;
     
     // Fetch a random LeetCode problem
     const problem = await getRandomProblem();
@@ -333,6 +638,7 @@ export default function Home() {
   const stopSession = () => {
     // Set recording to false first to prevent auto-restart
     setIsRecording(false);
+    isRecordingRef.current = false; // Update ref
     
     // Stop and abort the recognition to fully stop recording
     if (recognitionRef.current) {
@@ -353,6 +659,7 @@ export default function Home() {
     
     // Reset session state
     setSessionStarted(false);
+    sessionStartedRef.current = false; // Update ref
     setTimer(0);
     setFinalTime(null);
     setTranscript([]);
@@ -517,33 +824,481 @@ export default function Home() {
   // Home Screen
   if (!sessionStarted) {
   return (
-      <div className="min-h-screen bg-background text-foreground flex items-center justify-center">
-        <div className="max-w-2xl mx-auto px-6 text-center">
-          <h1 className="text-5xl font-bold mb-6 tracking-tight">Codey</h1>
-          <p className="text-xl text-muted-foreground mb-8">
-            Practice coding interviews with AI-powered feedback
-          </p>
-          
-          <div className="bg-card border border-border rounded-lg p-8 mb-8">
-            <h2 className="text-2xl font-semibold mb-4">Start Live Coding Interview</h2>
-            <p className="text-muted-foreground mb-6 leading-relaxed">
-              Your speech will be recorded using your microphone while you code. 
-              Speak naturally and explain your thought process as you solve the problem. 
-              Both your code and your explanation will be evaluated.
-            </p>
-            
-            <button
-              onClick={startSession}
-              className="px-8 py-4 bg-primary text-primary-foreground rounded-lg font-medium text-lg transition-all hover:opacity-90 active:scale-95 shadow-sm flex items-center gap-3 mx-auto"
-            >
-              <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
-              </svg>
-              Start Interview
-            </button>
+      <div className="min-h-screen bg-background text-foreground">
+        {/* Top Navigation Bar */}
+        <nav className="border-b border-border bg-card/50 backdrop-blur-sm sticky top-0 z-50">
+          <div className="w-full px-6 py-4">
+            <div className="flex items-center justify-between">
+              <h1 className="text-2xl font-bold tracking-tight">Codey</h1>
+              {user && userProfile ? (
+                <div className="relative" ref={profileDropdownRef}>
+                  <button
+                    onClick={() => setShowProfileDropdown(!showProfileDropdown)}
+                    className="flex items-center gap-2 hover:opacity-80 transition-opacity"
+                  >
+                    <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-primary font-semibold text-sm">
+                      {userProfile.username?.charAt(0).toUpperCase() || userProfile.email?.charAt(0).toUpperCase() || 'U'}
+                    </div>
+                    <span className="text-sm font-medium hidden sm:block">
+                      {userProfile.username || userProfile.email?.split('@')[0] || 'User'}
+                    </span>
+                    <svg 
+                      className={`h-4 w-4 text-muted-foreground transition-transform ${showProfileDropdown ? 'rotate-180' : ''}`}
+                      fill="none" 
+                      stroke="currentColor" 
+                      viewBox="0 0 24 24"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
+                  
+                  {showProfileDropdown && (
+                    <div className="absolute right-0 mt-2 w-48 bg-card border border-border rounded-lg shadow-lg z-50 overflow-hidden">
+                      <div className="px-4 py-3 border-b border-border">
+                        <p className="text-sm font-medium text-foreground">
+                          {userProfile.username || userProfile.email?.split('@')[0] || 'User'}
+                        </p>
+                        <p className="text-xs text-muted-foreground mt-1">
+                          {userProfile.email}
+                        </p>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await supabase.auth.signOut();
+                          setUser(null);
+                          setUserProfile(null);
+                          setShowProfileDropdown(false);
+                        }}
+                        className="w-full px-4 py-2 text-sm text-left text-muted-foreground hover:bg-muted transition-colors flex items-center gap-2"
+                      >
+                        <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                        </svg>
+                        Logout
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button 
+                    onClick={() => {
+                      setAuthMode('login');
+                      setAuthModalOpen(true);
+                    }}
+                    className="px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    Login
+                  </button>
+                  <button 
+                    onClick={() => {
+                      setAuthMode('signup');
+                      setAuthModalOpen(true);
+                    }}
+                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium transition-all hover:opacity-90 active:scale-95"
+                  >
+                    Sign Up
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </nav>
+
+        {/* Hero Section with Bento Dashboard */}
+        <div className="max-w-7xl mx-auto px-6 py-12">
+          <div className="mb-8 text-center">
+            <h2 className="text-4xl font-bold mb-3 tracking-tight">
+              {(() => {
+                const hour = new Date().getHours();
+                let greeting = 'Good morning';
+                if (hour >= 12 && hour < 17) {
+                  greeting = 'Good afternoon';
+                } else if (hour >= 17) {
+                  greeting = 'Good evening';
+                }
+                const username = userProfile?.username || userProfile?.email?.split('@')[0] || 'there';
+                return `${greeting}, ${username}`;
+              })()}
+            </h2>
+          </div>
+
+          {/* Bento Grid Dashboard */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            {/* KPI Card 1: Total Interviews */}
+            <div className="bg-card border border-border rounded-lg p-6">
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-sm text-muted-foreground">Total Interviews</p>
+                <svg className="h-5 w-5 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                </svg>
+              </div>
+              <p className="text-3xl font-bold">{loadingStats ? '...' : (userStats?.totalInterviews || 0)}</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {loadingStats ? '...' : `+${userStats?.thisWeekInterviews || 0} this week`}
+              </p>
+            </div>
+
+            {/* KPI Card 2: Average Score */}
+            <div className="bg-card border border-border rounded-lg p-6">
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-sm text-muted-foreground">Average Score</p>
+                <svg className="h-5 w-5 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                </svg>
+              </div>
+              <p className="text-3xl font-bold">{loadingStats ? '...' : `${userStats?.averageScore || 0}%`}</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {loadingStats ? '...' : userStats && userStats.totalInterviews > 1 
+                  ? `Based on ${userStats.totalInterviews} sessions` 
+                  : 'Start practicing to see your score'}
+              </p>
+            </div>
+
+            {/* KPI Card 3: Problems Solved */}
+            <div className="bg-card border border-border rounded-lg p-6">
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-sm text-muted-foreground">Problems Solved</p>
+                <svg className="h-5 w-5 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+              </div>
+              <p className="text-3xl font-bold">{loadingStats ? '...' : (userStats?.problemsSolved || 0)}</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {loadingStats ? '...' : `${userStats?.thisMonthProblems || 0} this month`}
+              </p>
+            </div>
+
+            {/* KPI Card 4: Best Streak */}
+            <div className="bg-card border border-border rounded-lg p-6">
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-sm text-muted-foreground">Best Streak</p>
+                <svg className="h-5 w-5 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+                </svg>
+              </div>
+              <p className="text-3xl font-bold">{loadingStats ? '...' : `${userStats?.bestStreak || 0} days`}</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {loadingStats ? '...' : `Current: ${userStats?.currentStreak || 0} days`}
+              </p>
+            </div>
+          </div>
+
+          {/* Bento Grid - Charts Section */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">
+            {/* Score Trend Chart */}
+            <div className="lg:col-span-2 bg-card border border-border rounded-lg p-6 flex flex-col min-h-[400px]">
+              <h3 className="text-lg font-semibold mb-4">Score Trend</h3>
+              <div className="flex-1 min-h-0 w-full relative">
+                {(() => {
+                  // Use real data from userStats or fallback to empty array
+                  const scores: number[] = userStats?.scoreTrend && userStats.scoreTrend.length > 0
+                    ? userStats.scoreTrend
+                    : [];
+                  
+                  // If no data, show placeholder
+                  if (scores.length === 0) {
+                    return (
+                      <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
+                        No data yet. Start practicing to see your progress!
+                      </div>
+                    );
+                  }
+                  
+                  // Smooth curve interpolation function (Cardinal spline with tension)
+                  const createSmoothPath = (points: { x: number; y: number }[]): string => {
+                    if (points.length < 2) return '';
+                    if (points.length === 2) {
+                      return `M ${points[0].x},${points[0].y} L ${points[1].x},${points[1].y}`;
+                    }
+                    
+                    const tension = 0.5; // Controls curve smoothness (0 = straight, 1 = very curved)
+                    let path = `M ${points[0].x},${points[0].y}`;
+                    
+                    for (let i = 0; i < points.length - 1; i++) {
+                      const p0 = i > 0 ? points[i - 1] : points[i];
+                      const p1 = points[i];
+                      const p2 = points[i + 1];
+                      const p3 = i < points.length - 2 ? points[i + 2] : p2;
+                      
+                      // Calculate control points for smooth cardinal spline
+                      const cp1x = p1.x + (p2.x - p0.x) * tension;
+                      const cp1y = p1.y + (p2.y - p0.y) * tension;
+                      const cp2x = p2.x - (p3.x - p1.x) * tension;
+                      const cp2y = p2.y - (p3.y - p1.y) * tension;
+                      
+                      path += ` C ${cp1x},${cp1y} ${cp2x},${cp2y} ${p2.x},${p2.y}`;
+                    }
+                    
+                    return path;
+                  };
+                  
+                  return (
+                    <svg viewBox="0 0 450 250" preserveAspectRatio="none" className="w-full h-full">
+                      <defs>
+                        <linearGradient id="scoreGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+                          <stop offset="0%" stopColor="oklch(0.6167 0.1367 135.6120)" stopOpacity="0.3" />
+                          <stop offset="100%" stopColor="oklch(0.6167 0.1367 135.6120)" stopOpacity="0" />
+                        </linearGradient>
+                      </defs>
+                      
+                      {(() => {
+                        const width = 450;
+                        const height = 250;
+                        const paddingLeft = 50;
+                        const paddingRight = 30;
+                        const paddingTop = 20;
+                        const paddingBottom = 40;
+                        const chartWidth = width - paddingLeft - paddingRight;
+                        const chartHeight = height - paddingTop - paddingBottom;
+                        const maxScore = 100;
+                        const minScore = 0;
+                        
+                        const dataPoints = scores.map((score, index) => {
+                          const x = paddingLeft + (index / Math.max(1, scores.length - 1)) * chartWidth;
+                          const y = paddingTop + chartHeight - ((score - minScore) / (maxScore - minScore)) * chartHeight;
+                          return { x, y, score };
+                        });
+                        
+                        const smoothPath = createSmoothPath(dataPoints);
+                        const areaPath = smoothPath + ` L ${paddingLeft + chartWidth},${paddingTop + chartHeight} L ${paddingLeft},${paddingTop + chartHeight} Z`;
+                        
+                        return (
+                          <>
+                            {/* Grid lines for Y-axis */}
+                            {[0, 25, 50, 75, 100].map((value) => {
+                              const y = paddingTop + chartHeight - ((value - minScore) / (maxScore - minScore)) * chartHeight;
+                              return (
+                                <g key={value}>
+                                  <line
+                                    x1={paddingLeft}
+                                    y1={y}
+                                    x2={paddingLeft + chartWidth}
+                                    y2={y}
+                                    stroke="oklch(var(--muted))"
+                                    strokeWidth="1"
+                                    strokeDasharray="2,2"
+                                    opacity="0.3"
+                                  />
+                                </g>
+                              );
+                            })}
+                            
+                            {/* Area fill */}
+                            <path
+                              d={areaPath}
+                              fill="url(#scoreGradient)"
+                            />
+                            
+                            {/* Smooth curved line */}
+                            <path
+                              d={smoothPath}
+                              fill="none"
+                              stroke="oklch(0.6167 0.1367 135.6120)"
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            
+                            {/* Data points */}
+                            {dataPoints.map((point, index) => (
+                              <circle
+                                key={index}
+                                cx={point.x}
+                                cy={point.y}
+                                r="4"
+                                fill="oklch(0.6167 0.1367 135.6120)"
+                                stroke="oklch(var(--background))"
+                                strokeWidth="2"
+                              />
+                            ))}
+                            
+                            {/* Y-axis labels */}
+                            {[0, 25, 50, 75, 100].map((value) => {
+                              const y = paddingTop + chartHeight - ((value - minScore) / (maxScore - minScore)) * chartHeight;
+                              return (
+                                <text
+                                  key={value}
+                                  x={paddingLeft - 10}
+                                  y={y + 4}
+                                  textAnchor="end"
+                                  fontSize="11"
+                                  fill="currentColor"
+                                  className="font-medium text-foreground"
+                                >
+                                  {value}%
+                                </text>
+                              );
+                            })}
+                            
+                            {/* X-axis labels */}
+                            {dataPoints.map((point, index) => (
+                              <text
+                                key={index}
+                                x={point.x}
+                                y={height - paddingBottom + 20}
+                                textAnchor="middle"
+                                fontSize="11"
+                                fill="currentColor"
+                                className="font-medium text-foreground"
+                              >
+                                {index + 1}
+                              </text>
+                            ))}
+                            
+                            {/* Y-axis label */}
+                            <text
+                              x={15}
+                              y={height / 2}
+                              textAnchor="middle"
+                              fontSize="11"
+                              fill="currentColor"
+                              transform={`rotate(-90, 15, ${height / 2})`}
+                              className="font-medium text-foreground"
+                            >
+                              Score
+                            </text>
+                            
+                            {/* X-axis label */}
+                            <text
+                              x={paddingLeft + chartWidth / 2}
+                              y={height - 5}
+                              textAnchor="middle"
+                              fontSize="11"
+                              fill="currentColor"
+                              className="font-medium text-foreground"
+                            >
+                              Last Interview
+                            </text>
+                          </>
+                        );
+                      })()}
+                    </svg>
+                  );
+                })()}
+              </div>
+            </div>
+
+            {/* Difficulty Distribution */}
+            <div className="bg-card border border-border rounded-lg p-6">
+              <h3 className="text-lg font-semibold mb-4">By Difficulty</h3>
+              {loadingStats ? (
+                <div className="space-y-4">
+                  <div className="animate-pulse">
+                    <div className="h-2 bg-muted rounded w-full"></div>
+                  </div>
+                  <div className="animate-pulse">
+                    <div className="h-2 bg-muted rounded w-full"></div>
+                  </div>
+                  <div className="animate-pulse">
+                    <div className="h-2 bg-muted rounded w-full"></div>
+                  </div>
+                </div>
+              ) : userStats?.difficultyDistribution ? (
+                <div className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm text-muted-foreground">Easy</span>
+                      <span className="text-sm font-medium">{userStats.difficultyDistribution.Easy}%</span>
+                    </div>
+                    <div className="w-full bg-muted rounded-full h-2">
+                      <div 
+                        className="bg-green-500 h-2 rounded-full transition-all" 
+                        style={{ width: `${userStats.difficultyDistribution.Easy}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm text-muted-foreground">Medium</span>
+                      <span className="text-sm font-medium">{userStats.difficultyDistribution.Medium}%</span>
+                    </div>
+                    <div className="w-full bg-muted rounded-full h-2">
+                      <div 
+                        className="bg-yellow-500 h-2 rounded-full transition-all" 
+                        style={{ width: `${userStats.difficultyDistribution.Medium}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm text-muted-foreground">Hard</span>
+                      <span className="text-sm font-medium">{userStats.difficultyDistribution.Hard}%</span>
+                    </div>
+                    <div className="w-full bg-muted rounded-full h-2">
+                      <div 
+                        className="bg-red-500 h-2 rounded-full transition-all" 
+                        style={{ width: `${userStats.difficultyDistribution.Hard}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-sm text-muted-foreground text-center py-4">
+                  No data yet
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Quick Start Section */}
+          <div className="bg-card border border-border rounded-lg p-8">
+            <div className="flex flex-col md:flex-row items-center justify-between gap-6">
+              <div className="flex-1">
+                <h2 className="text-2xl font-semibold mb-2">Ready to Practice?</h2>
+                <p className="text-muted-foreground mb-4">
+                  Start a live coding interview session. Your speech will be recorded and evaluated along with your code.
+                </p>
+                <div className="flex flex-wrap gap-2 text-sm text-muted-foreground">
+                  <span className="flex items-center gap-1">
+                    <svg className="h-4 w-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                    </svg>
+                    AI-Powered Feedback
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <svg className="h-4 w-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                    </svg>
+                    Real LeetCode Problems
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <svg className="h-4 w-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                    </svg>
+                    Speech Evaluation
+                  </span>
+        </div>
+              </div>
+              <button
+                onClick={startSession}
+                className="px-8 py-4 bg-primary text-primary-foreground rounded-lg font-medium text-lg transition-all hover:opacity-90 active:scale-95 shadow-sm flex items-center gap-3 whitespace-nowrap"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                </svg>
+                Start Interview
+              </button>
+            </div>
           </div>
         </div>
-        <ThemeToggle />
+        <div className="fixed bottom-6 right-6 z-50">
+          <ThemeToggle />
+        </div>
+        <AuthModal
+          isOpen={authModalOpen}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setLoginEmail('');
+          }}
+          mode={authMode}
+          onSwitchMode={() => setAuthMode(authMode === 'login' ? 'signup' : 'login')}
+          onSwitchToLogin={(email) => {
+            setAuthMode('login');
+            if (email) setLoginEmail(email);
+          }}
+          initialEmail={loginEmail}
+        />
       </div>
     );
   }
@@ -577,7 +1332,9 @@ export default function Home() {
               {isRecording && !isSubmitting && !submissionResult && (
                 <div className="flex items-center gap-2">
                   <div className="relative">
-                    <div className="absolute inset-0 rounded-full bg-primary/20 animate-ping"></div>
+                    {isAudioDetected && (
+                      <div className="absolute inset-0 rounded-full bg-primary/20 animate-ping"></div>
+                    )}
                     <div className="relative bg-primary rounded-full p-2">
                       <svg className="h-4 w-4 text-primary-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
@@ -929,8 +1686,8 @@ export default function Home() {
                     </p>
                     <p className="text-sm text-card-foreground">
                       <strong>Explanation:</strong> Because nums[0] + nums[1] == 9, we return [0, 1].
-                    </p>
-                  </div>
+          </p>
+        </div>
                   <div className="bg-muted p-4 rounded-lg mb-4">
                     <p className="text-sm font-semibold mb-2">Constraints:</p>
                     <ul className="text-sm text-card-foreground list-disc list-inside space-y-1">
@@ -1026,6 +1783,13 @@ export default function Home() {
                     <button
                       onClick={async () => {
                         console.log('🔴 Submit button clicked');
+                        
+                        // Prevent double submission
+                        if (isSubmitting || submissionResult) {
+                          console.log('🔴 ⚠️ Submission already in progress or completed. Ignoring click.');
+                          return;
+                        }
+                        
                         if (!sessionStarted) {
                           alert('Please start a session first');
                           return;
@@ -1034,6 +1798,7 @@ export default function Home() {
                         console.log('🔴 Setting isSubmitting to true');
                         // Set submitting first to prevent auto-restart
                         setIsSubmitting(true);
+                        isSubmittingRef.current = true; // Update ref
                         
                         console.log('🔴 Current transcript before stopping:', transcript);
                         console.log('🔴 Transcript length:', transcript.length);
@@ -1068,6 +1833,7 @@ export default function Home() {
                         console.log('🔴 Setting isRecording to false');
                         // Stop recording
                         setIsRecording(false);
+                        isRecordingRef.current = false; // Update ref
                         
                         console.log('🔴 Stopping recognition, current ref:', recognitionRef.current);
                         // Stop and abort the recognition to fully stop recording
@@ -1111,23 +1877,43 @@ export default function Home() {
                         // Save the final time when submitting
                         setFinalTime(timer);
                         
-                        console.log('🔴 Sending transcript to API:', finalTranscript);
-                        console.log('🔴 Transcript array length:', finalTranscript.length);
-                        console.log('🔴 Transcript joined:', finalTranscript.join(' '));
+                        const transcriptToSend = finalTranscript.length > 0 ? finalTranscript : transcript;
+                        const transcriptText = transcriptToSend.join(' ');
+                        
+                        console.log('🔴 Sending transcript to API');
+                        console.log('🔴 Transcript array length:', transcriptToSend.length);
+                        console.log('🔴 Transcript text length (chars):', transcriptText.length);
+                        console.log('🔴 Transcript preview (first 200 chars):', transcriptText.substring(0, 200));
+                        console.log('🔴 Transcript preview (last 200 chars):', transcriptText.substring(Math.max(0, transcriptText.length - 200)));
+                        
+                        // Check if transcript is suspiciously short
+                        if (transcriptText.length < 50 && timer > 60) {
+                          console.warn('⚠️ WARNING: Transcript seems too short for a long session!');
+                          console.warn('⚠️ Timer was:', timer, 'seconds');
+                          console.warn('⚠️ Full transcript array:', transcriptToSend);
+                        }
                         
                         try {
+                          const requestBody = {
+                            code,
+                            transcript: transcriptToSend,
+                            problemTitle: currentProblem?.title || 'Coding Problem',
+                            testResults,
+                            language: selectedLanguage,
+                          };
+                          
+                          const requestBodySize = JSON.stringify(requestBody).length;
+                          console.log('🔴 Request body size (chars):', requestBodySize);
+                          if (requestBodySize > 1000000) {
+                            console.warn('⚠️ WARNING: Request body is very large (>1MB)');
+                          }
+                          
                           const response = await fetch('/api/submit', {
                             method: 'POST',
                             headers: {
                               'Content-Type': 'application/json',
                             },
-                            body: JSON.stringify({
-                              code,
-                              transcript: finalTranscript.length > 0 ? finalTranscript : transcript,
-                              problemTitle: currentProblem?.title || 'Coding Problem',
-                              testResults,
-                              language: selectedLanguage,
-                            }),
+                            body: JSON.stringify(requestBody),
                           });
 
                           const data = await response.json();
@@ -1135,17 +1921,74 @@ export default function Home() {
                           if (data.success && data.evaluation) {
                             setSubmissionResult(data.evaluation);
                             setActiveProblemTab('results');
+                            
+                            // Reset isSubmitting after successful submission
+                            // The button will remain disabled because submissionResult exists
+                            setIsSubmitting(false);
+                            isSubmittingRef.current = false; // Update ref
+                            
+                            // Save session to database
+                            if (user && currentProblem) {
+                              try {
+                                const { data: { session } } = await supabase.auth.getSession();
+                                if (session) {
+                                  await fetch('/api/user/session', {
+                                    method: 'POST',
+                                    headers: {
+                                      'Content-Type': 'application/json',
+                                      'Authorization': `Bearer ${session.access_token}`,
+                                    },
+                                    body: JSON.stringify({
+                                      problemTitle: currentProblem.title,
+                                      problemSlug: currentProblem.titleSlug,
+                                      difficulty: currentProblem.difficulty,
+                                      language: selectedLanguage,
+                                      code,
+                                      transcript: finalTranscript.length > 0 ? finalTranscript : transcript,
+                                      score: data.evaluation.totalScore,
+                                      correctnessScore: data.evaluation.breakdown.correctness,
+                                      codeQualityScore: data.evaluation.breakdown.codeQuality,
+                                      explanationQualityScore: data.evaluation.breakdown.explanationQuality,
+                                      alignmentScore: data.evaluation.breakdown.alignment,
+                                      testResults,
+                                      feedback: data.evaluation.feedback,
+                                      durationSeconds: finalTime || timer,
+                                    }),
+                                  });
+                                  
+                                  // Refresh stats after saving
+                                  const statsResponse = await fetch('/api/user/stats', {
+                                    headers: {
+                                      'Authorization': `Bearer ${session.access_token}`,
+                                    },
+                                  });
+                                  if (statsResponse.ok) {
+                                    const stats = await statsResponse.json();
+                                    setUserStats(stats);
+                                  }
+                                }
+                              } catch (error) {
+                                console.error('Error saving session:', error);
+                                // Don't show error to user, just log it
+                              }
+                            }
                           } else {
                             alert(data.error || 'Failed to evaluate submission');
+                            // Only reset isSubmitting on error, not on success
+                            setIsSubmitting(false);
+                            isSubmittingRef.current = false; // Update ref
                           }
                         } catch (error: any) {
                           console.error('Submission error:', error);
                           alert('Failed to submit. Please try again.');
-                        } finally {
+                          // Reset isSubmitting on error
                           setIsSubmitting(false);
+                          isSubmittingRef.current = false; // Update ref
                         }
+                        // Note: We don't reset isSubmitting in finally block anymore
+                        // Successful submissions keep isSubmitting=true to prevent double submission
                       }}
-                      disabled={isSubmitting || !sessionStarted}
+                      disabled={isSubmitting || !sessionStarted || !!submissionResult}
                       className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium transition-all hover:opacity-90 active:scale-95 shadow-sm flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                       title="Submit your solution"
                     >
@@ -1169,7 +2012,44 @@ export default function Home() {
                   </div>
                 </div>
                 
-                {showTestResults && testResults.length > 0 ? (
+                {isRunningTests ? (
+                  <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
+                    {/* Skeleton Loading for Test Cases */}
+                    <div className="px-4 py-3 border-b border-border flex items-center justify-between flex-shrink-0">
+                      <div className="h-5 w-32 bg-muted rounded animate-pulse"></div>
+                      <div className="h-4 w-20 bg-muted rounded animate-pulse"></div>
+                    </div>
+                    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+                      {/* Skeleton Test Case Tabs - Fixed at top */}
+                      <div className="flex items-center gap-1 px-4 py-2 border-b border-border overflow-x-auto flex-shrink-0">
+                        {testCases.map((_, index) => (
+                          <div
+                            key={index}
+                            className="px-3 py-1.5 bg-muted rounded-lg animate-pulse flex-shrink-0"
+                            style={{ minWidth: '80px' }}
+                          ></div>
+                        ))}
+                      </div>
+                      {/* Skeleton Test Case Content - Scrollable */}
+                      <div className="flex-1 overflow-y-auto p-4 min-h-0">
+                        <div className="space-y-3">
+                          <div className="space-y-2">
+                            <div className="h-4 w-24 bg-muted rounded animate-pulse"></div>
+                            <div className="h-10 w-full bg-muted rounded animate-pulse"></div>
+                          </div>
+                          <div className="space-y-2">
+                            <div className="h-4 w-24 bg-muted rounded animate-pulse"></div>
+                            <div className="h-10 w-full bg-muted rounded animate-pulse"></div>
+                          </div>
+                          <div className="space-y-2">
+                            <div className="h-4 w-24 bg-muted rounded animate-pulse"></div>
+                            <div className="h-10 w-full bg-muted rounded animate-pulse"></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : showTestResults && testResults.length > 0 ? (
                   <div className="flex-1 flex flex-col min-h-0 bg-background">
                     {/* Accepted Status and Runtime - Fixed */}
                     <div className="px-4 py-3 border-b border-border flex items-center justify-between flex-shrink-0">
